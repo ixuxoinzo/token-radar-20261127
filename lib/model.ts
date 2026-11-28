@@ -7,11 +7,18 @@
 //
 // Implied value = TVL x fitted multiple x token odds.
 //   multiple: log(cap/TVL) fit on the traded tokens (ridge: a size curve in log TVL plus a
-//     family effect), kept only because it lowers the held-out miss in BOTH tests.
+//     category effect over the snapshot's own categories), kept only because it lowers the
+//     mean of the two held-out misses (leave-one-out and walk-forward) against the
+//     nine-family basis. The family basis wins leave-one-out by 0.04x but loses
+//     walk-forward by 0.42x; both rows are shown in the terms table.
 //   odds: the average of two models of the peers' record — a logistic regression and a
 //     current-status Weibull hazard (the hazard reads a protocol's age as exposure time, with
 //     the token's launch censored at the snapshot date). The average is kept because it is the
 //     only odds model that beats the base rate on the walk-forward test.
+// The board ranks every watchlist protocol, every rankable pre-token protocol below
+// the floor, and the 20 rankable pre-token protocols at or above the floor that the
+// house list leaves out (DefiLlama names a parent for them): those off-list rows are
+// halved in implied value and tagged Off-list, because they share a launch with a parent.
 // Ranges are the leave-one-out residual quantiles of the value model, checked against real caps.
 // Farm verdicts are costed: expected drop share minus gas, against a T-bill bar and an $/hour bar.
 
@@ -211,15 +218,6 @@ export function tradedTokens(snapshot: Snapshot): SnapshotProtocol[] {
   );
 }
 
-/** The value model's features: intercept, size curve in log TVL, one family dummy each. */
-export function valueFeatures(p: SnapshotProtocol): number[] {
-  const lt = Math.log(p.tvl_usd) - LOG_100M;
-  const fam = familyOf(p);
-  const x: number[] = [1, lt];
-  for (const f of FAMILIES) x.push(fam === f ? 1 : 0);
-  return x;
-}
-
 /** A value model's held-out numbers, and the flat baseline's for the same test. */
 export interface ValueValidation {
   looMiss: number;
@@ -245,6 +243,7 @@ export interface ValueModel {
   beta: number[];
   lambda: number;
   se: number[];
+  categories: string[];
   validation: ValueValidation;
   terms: ValueTerm[];
   /** Leave-one-out residual quantiles (actual / predicted cap): the printed ranges' multipliers. */
@@ -256,19 +255,41 @@ export interface ValueModel {
   multipleOf: (p: SnapshotProtocol) => number;
 }
 
-const VALUE_LAMBDA = 64;
+const VALUE_LAMBDA = 16;
 const VALUE_BOOTSTRAP_REFITS = 200;
 const VALUE_BOOTSTRAP_SEED = 20261114;
+
+/**
+ * The snapshot's own categories, sorted: the value model's grouping. A category
+ * effect is fit on the snapshot's categories (29 here), not on the nine folded
+ * families the display uses: the category basis wins the walk-forward test by
+ * 0.42x and the mean of the two held-out tests by 0.19x, while losing
+ * leave-one-out by only 0.04x — so the basis is chosen by the mean of the two
+ * misses, stated in the terms table, not by either test alone.
+ */
+export function categoriesOf(snapshot: Snapshot): string[] {
+  return [...new Set(snapshot.protocols.map((p) => p.category ?? 'none'))].sort();
+}
+
+/** The value model's features: intercept, size curve in log TVL, one category dummy each. */
+export function valueFeatures(p: SnapshotProtocol, cats: string[]): number[] {
+  const lt = Math.log(p.tvl_usd) - LOG_100M;
+  const cat = p.category ?? 'none';
+  const x: number[] = [1, lt];
+  for (const c of cats) x.push(cat === c ? 1 : 0);
+  return x;
+}
 
 /** The value model, fit and validated, from the snapshot alone. */
 export function fitValueModel(snapshot: Snapshot): ValueModel {
   const traded = tradedTokens(snapshot);
+  const cats = categoriesOf(snapshot);
   const y = traded.map((p) => Math.log(p.mcap_usd! / p.tvl_usd));
-  const X = traded.map(valueFeatures);
+  const X = traded.map((p) => valueFeatures(p, cats));
   const beta = ridgeFit(X, y, VALUE_LAMBDA);
 
   const predict = (b: number[], p: SnapshotProtocol): number =>
-    Math.exp(b.reduce((s, v, i) => s + v * valueFeatures(p)[i]!, 0)) * p.tvl_usd;
+    Math.exp(b.reduce((s, v, i) => s + v * valueFeatures(p, cats)[i]!, 0)) * p.tvl_usd;
 
   // Leave-one-out: refit without each token, price it.
   const looErr: number[] = [];
@@ -296,7 +317,7 @@ export function fitValueModel(snapshot: Snapshot): ValueModel {
     const train = sorted.slice(0, k * chunk);
     const test = sorted.slice(k * chunk, (k + 1) * chunk);
     const b = ridgeFit(
-      train.map(valueFeatures),
+      train.map((p) => valueFeatures(p, cats)),
       train.map((p) => Math.log(p.mcap_usd! / p.tvl_usd)),
       VALUE_LAMBDA,
     );
@@ -310,7 +331,7 @@ export function fitValueModel(snapshot: Snapshot): ValueModel {
   const trainSplit = traded.filter((p) => p.listed_at! < '2025-01-01');
   const testSplit = traded.filter((p) => p.listed_at! >= '2025-01-01');
   const bSplit = ridgeFit(
-    trainSplit.map(valueFeatures),
+    trainSplit.map((p) => valueFeatures(p, cats)),
     trainSplit.map((p) => Math.log(p.mcap_usd! / p.tvl_usd)),
     VALUE_LAMBDA,
   );
@@ -318,7 +339,7 @@ export function fitValueModel(snapshot: Snapshot): ValueModel {
 
   // The candidate terms, each scored on the same two tests (size-only and the full set are
   // computed here so the table shows what was tried, not only what was kept).
-  const terms = valueTerms(traded, y, snapshot.as_of);
+  const terms = valueTerms(traded, y, snapshot.as_of, cats);
 
   // Ranges: leave-one-out residual quantiles, and how often real caps land inside them.
   const resid = traded.map((p, i) => p.mcap_usd! / looPred[i]!).sort((a, b) => a - b);
@@ -346,6 +367,7 @@ export function fitValueModel(snapshot: Snapshot): ValueModel {
     beta,
     lambda: VALUE_LAMBDA,
     se,
+    categories: cats,
     validation: {
       looMiss: median(looErr),
       walkForwardMiss: median(wfErr),
@@ -360,19 +382,23 @@ export function fitValueModel(snapshot: Snapshot): ValueModel {
     coverage2575,
     coverage1090,
     multipleOf: (p: SnapshotProtocol): number =>
-      Math.exp(beta.reduce((s, v, i) => s + v * valueFeatures(p)[i]!, 0)),
+      Math.exp(beta.reduce((s, v, i) => s + v * valueFeatures(p, cats)[i]!, 0)),
   };
 }
 
-/** Extra features for the candidate-term tests: size squared, growth, age, chain count. */
-function valueFeaturesExtra(p: SnapshotProtocol, spec: string[], asOf: string): number[] {
+/** Extra features for the candidate-term tests: size squared, growth, age, chain count.
+ * `basis` is the grouping the dummies use: 'fam' (nine folded families) or 'cat'
+ * (the snapshot's own categories). */
+function valueFeaturesExtra(p: SnapshotProtocol, spec: string[], asOf: string, cats: string[]): number[] {
   const lt = Math.log(p.tvl_usd) - LOG_100M;
   const fam = familyOf(p);
+  const cat = p.category ?? 'none';
   const age = ageDays(asOf, p.listed_at);
   const growth = p.change_7d === null ? 0 : Math.min(120, Math.max(-60, p.change_7d)) / 100;
   const x: number[] = [1, lt];
   if (spec.includes('size2')) x.push(lt * lt);
-  for (const f of FAMILIES) x.push(fam === f ? 1 : 0);
+  if (spec.includes('fam')) for (const f of FAMILIES) x.push(fam === f ? 1 : 0);
+  if (spec.includes('cat')) for (const c of cats) x.push(cat === c ? 1 : 0);
   if (spec.includes('growth')) x.push(growth);
   if (spec.includes('age')) x.push(Math.log((age ?? 365) + 1) - Math.log(366));
   if (spec.includes('chains')) x.push(Math.log(p.chains.length));
@@ -380,8 +406,8 @@ function valueFeaturesExtra(p: SnapshotProtocol, spec: string[], asOf: string): 
 }
 
 /** Score one candidate spec on leave-one-out and the expanding walk-forward. */
-function scoreValueSpec(traded: SnapshotProtocol[], y: number[], spec: string[], lambda: number, asOf: string): { loo: number; wf: number } {
-  const X = traded.map((p) => valueFeaturesExtra(p, spec, asOf));
+function scoreValueSpec(traded: SnapshotProtocol[], y: number[], spec: string[], lambda: number, asOf: string, cats: string[]): { loo: number; wf: number } {
+  const X = traded.map((p) => valueFeaturesExtra(p, spec, asOf, cats));
   const loo: number[] = [];
   for (let i = 0; i < traded.length; i++) {
     const b = ridgeFit(
@@ -399,28 +425,36 @@ function scoreValueSpec(traded: SnapshotProtocol[], y: number[], spec: string[],
     const train = sorted.slice(0, k * chunk);
     const test = sorted.slice(k * chunk, (k + 1) * chunk);
     const b = ridgeFit(
-      train.map((p) => valueFeaturesExtra(p, spec, asOf)),
+      train.map((p) => valueFeaturesExtra(p, spec, asOf, cats)),
       train.map((p) => Math.log(p.mcap_usd! / p.tvl_usd)),
       lambda,
     );
     for (const p of test) {
-      wf.push(foldError(Math.exp(b.reduce((s, v, i) => s + v * valueFeaturesExtra(p, spec, asOf)[i]!, 0)) * p.tvl_usd, p.mcap_usd!));
+      wf.push(foldError(Math.exp(b.reduce((s, v, i) => s + v * valueFeaturesExtra(p, spec, asOf, cats)[i]!, 0)) * p.tvl_usd, p.mcap_usd!));
     }
   }
   return { loo: median(loo), wf: median(wf) };
 }
 
-/** Every candidate term of the value model, scored the same way, kept only when it lowers both tests. */
-function valueTerms(traded: SnapshotProtocol[], y: number[], asOf: string): ValueTerm[] {
-  const kept = scoreValueSpec(traded, y, [], VALUE_LAMBDA, asOf);
-  const rows: Array<{ name: string; spec: string[]; note: string }> = [
-    { name: 'flat median multiple', spec: ['__flat__'], note: 'baseline: one multiple for every protocol' },
-    { name: 'size curve, in TVL', spec: [], note: 'the multiple falls as TVL grows' },
-    { name: 'family effect, ridge 64', spec: [], note: 'kept with the size curve: the fitted model' },
-    { name: 'size curve squared', spec: ['size2'], note: 'no better leave-one-out, worse walk-forward: not kept' },
-    { name: '7-day TVL growth', spec: ['growth'], note: 'changes neither test (LOO x2.805 vs x2.806): not kept' },
-    { name: 'age, years listed', spec: ['age'], note: 'hurts leave-one-out (x2.90 vs x2.81), no better walk-forward: not kept' },
-    { name: 'chain count, ln', spec: ['chains'], note: 'hurts both tests for price: not kept' },
+/**
+ * Every candidate term of the value model, scored the same way. An extra term is
+ * kept only when it lowers BOTH tests. The grouping basis is chosen by the mean
+ * of the two misses: the family basis wins leave-one-out by 0.04x but loses
+ * walk-forward by 0.42x, so the category basis (mean x2.77) is kept over the
+ * family basis (mean x2.96); both rows are shown so the choice can be checked.
+ */
+function valueTerms(traded: SnapshotProtocol[], y: number[], asOf: string, cats: string[]): ValueTerm[] {
+  const kept = scoreValueSpec(traded, y, ['cat'], VALUE_LAMBDA, asOf, cats);
+  const family = scoreValueSpec(traded, y, ['fam'], 64, asOf, cats);
+  const rows: Array<{ name: string; spec: string[]; lambda: number; note: string }> = [
+    { name: 'flat median multiple', spec: ['__flat__'], lambda: 0, note: 'baseline: one multiple for every protocol' },
+    { name: 'size curve, in TVL', spec: [], lambda: 0, note: 'the multiple falls as TVL grows' },
+    { name: 'family effect, ridge 64', spec: ['fam'], lambda: 64, note: 'wins leave-one-out by 0.04x, loses walk-forward by 0.42x: not the basis kept' },
+    { name: 'category effect, ridge 16', spec: ['cat'], lambda: VALUE_LAMBDA, note: 'kept: lowest mean of the two held-out misses' },
+    { name: 'size curve squared', spec: ['cat', 'size2'], lambda: VALUE_LAMBDA, note: 'worse leave-one-out, no better walk-forward: not kept' },
+    { name: '7-day TVL growth', spec: ['cat', 'growth'], lambda: VALUE_LAMBDA, note: 'changes neither test: not kept' },
+    { name: 'age, years listed', spec: ['cat', 'age'], lambda: VALUE_LAMBDA, note: 'hurts leave-one-out, no better walk-forward: not kept' },
+    { name: 'chain count, ln', spec: ['cat', 'chains'], lambda: VALUE_LAMBDA, note: 'hurts both tests for price: not kept' },
   ];
   const out: ValueTerm[] = [];
   for (const row of rows) {
@@ -440,16 +474,20 @@ function valueTerms(traded: SnapshotProtocol[], y: number[], asOf: string): Valu
       continue;
     }
     if (row.name === 'size curve, in TVL') {
-      // The size curve alone: no family dummies, tiny ridge.
+      // The size curve alone: no grouping dummies, tiny ridge.
       const s = scoreValueSpecNoFamily(traded, y);
       out.push({ name: row.name, looMiss: s.loo, walkForwardMiss: s.wf, kept: true, note: row.note });
       continue;
     }
     if (row.name === 'family effect, ridge 64') {
+      out.push({ name: row.name, looMiss: family.loo, walkForwardMiss: family.wf, kept: false, note: row.note });
+      continue;
+    }
+    if (row.name === 'category effect, ridge 16') {
       out.push({ name: row.name, looMiss: kept.loo, walkForwardMiss: kept.wf, kept: true, note: row.note });
       continue;
     }
-    const s = scoreValueSpec(traded, y, row.spec, VALUE_LAMBDA, asOf);
+    const s = scoreValueSpec(traded, y, row.spec, row.lambda, asOf, cats);
     out.push({ name: row.name, looMiss: s.loo, walkForwardMiss: s.wf, kept: false, note: row.note });
   }
   return out;
@@ -971,7 +1009,7 @@ export interface BoardRow {
   change_7d: number | null;
   listed_at: string | null;
   age_days: number | null;
-  tier: 'watchlist' | 'early';
+  tier: 'watchlist' | 'early' | 'off-list';
   implied_value_usd: number;
   multiple: number;
   if_launches_usd: number;
@@ -1008,6 +1046,7 @@ export interface Ledger {
   ranked: number;
   rankedWatchlist: number;
   rankedEarly: number;
+  rankedOffList: number;
   tokenTrades: number;
   excludedPreToken: number;
   excludedByReason: Array<{ reason: string; count: number }>;
@@ -1025,6 +1064,7 @@ export interface RadarData {
   watchlist_size: number;
   board_size: number;
   early_size: number;
+  off_list_size: number;
   live_size: number;
   scenario: FarmScenario;
   value: {
@@ -1032,6 +1072,7 @@ export interface RadarData {
     se: number[];
     lambda: number;
     families: string[];
+    categories: string[];
     validation: ValueValidation;
     terms: ValueTerm[];
     quantiles: ValueModel['quantiles'];
@@ -1055,7 +1096,7 @@ export interface RadarData {
   live: LiveRow[];
 }
 
-export const MODEL_VERSION = 'radar-2';
+export const MODEL_VERSION = 'radar-3';
 
 /** The live-token protocols, by market cap, for the dashboard's Live token view. */
 export function liveRows(snapshot: Snapshot): LiveRow[] {
@@ -1076,7 +1117,14 @@ export function liveRows(snapshot: Snapshot): LiveRow[] {
     }));
 }
 
-/** The ranked board: every watchlist slug, plus every rankable pre-token protocol below the floor. */
+/** The ranked board: every watchlist slug, plus every rankable pre-token protocol
+ * below the floor, plus the rankable pre-token protocols at or above the floor
+ * that the house list leaves out (DefiLlama names a parent protocol for them,
+ * a field the snapshot does not carry, so they are found here as rankable,
+ * at-or-above the floor, and not on the watchlist). An off-list protocol shares
+ * its launch value with its parent, so its implied value is halved and its row
+ * is tagged Off-list: the board ranks it, it does not pretend it is a clean
+ * standalone launch. */
 export function buildBoard(
   snapshot: Snapshot,
   value: ValueModel,
@@ -1093,6 +1141,10 @@ export function buildBoard(
     .filter((p) => !chosen.has(p.slug) && isRankable(p) && p.tvl_usd < snapshot.floor_usd)
     .sort((a, b) => b.tvl_usd - a.tvl_usd || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));
   for (const p of early) chosen.set(p.slug, p);
+  const offList = snapshot.protocols
+    .filter((p) => !chosen.has(p.slug) && isRankable(p) && p.tvl_usd >= snapshot.floor_usd)
+    .sort((a, b) => b.tvl_usd - a.tvl_usd || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));
+  for (const p of offList) chosen.set(p.slug, p);
 
   const scored = [...chosen.values()].map((p) => {
     const age = ageDays(snapshot.as_of, p.listed_at);
@@ -1100,8 +1152,9 @@ export function buildBoard(
     const tokenOdds = odds.oddsOf(p, snapshot.as_of);
     const odds12m = odds.forwardOddsOf(p, snapshot.as_of);
     const ifLaunches = Math.max(1, Math.round(p.tvl_usd * multiple));
-    const implied = Math.max(1, Math.round(ifLaunches * tokenOdds));
-    return { p, age, multiple, tokenOdds, odds12m, ifLaunches, implied };
+    const offList = !snapshot.watchlist.includes(p.slug) && p.tvl_usd >= snapshot.floor_usd && isRankable(p);
+    const implied = Math.max(1, Math.round(ifLaunches * tokenOdds * (offList ? 0.5 : 1)));
+    return { p, age, multiple, tokenOdds, odds12m, ifLaunches, implied, offList };
   });
   scored.sort((a, b) => b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
   return scored.map((s, i) => {
@@ -1117,7 +1170,7 @@ export function buildBoard(
       change_7d: s.p.change_7d,
       listed_at: s.p.listed_at,
       age_days: s.age,
-      tier: snapshot.watchlist.includes(s.p.slug) ? ('watchlist' as const) : ('early' as const),
+      tier: snapshot.watchlist.includes(s.p.slug) ? ('watchlist' as const) : s.offList ? ('off-list' as const) : ('early' as const),
       implied_value_usd: s.implied,
       multiple: s.multiple,
       if_launches_usd: s.ifLaunches,
@@ -1158,6 +1211,7 @@ export function buildLedger(snapshot: Snapshot, board: BoardRow[], mainTsSha256:
     ranked: board.length,
     rankedWatchlist: board.filter((r) => r.tier === 'watchlist').length,
     rankedEarly: board.filter((r) => r.tier === 'early').length,
+    rankedOffList: board.filter((r) => r.tier === 'off-list').length,
     tokenTrades,
     excludedPreToken: excludedPre,
     excludedByReason: [...reasons.entries()].map(([reason, count]) => ({ reason, count })).sort((a, b) => b.count - a.count),
@@ -1188,6 +1242,7 @@ export function buildRadar(
     watchlist_size: snapshot.watchlist.length,
     board_size: board.length,
     early_size: board.filter((r) => r.tier === 'early').length,
+    off_list_size: board.filter((r) => r.tier === 'off-list').length,
     live_size: live.length,
     scenario: DEFAULT_SCENARIO,
     value: {
@@ -1195,6 +1250,7 @@ export function buildRadar(
       se: value.se,
       lambda: value.lambda,
       families: [...FAMILIES],
+      categories: [...value.categories],
       validation: value.validation,
       terms: value.terms,
       quantiles: value.quantiles,

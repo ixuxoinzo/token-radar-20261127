@@ -42,14 +42,16 @@
 
   // ---------- the model, recomputed in this browser ----------
   var FAMS = DATA.value.families;
+  var CATS = DATA.value.categories;
   var BETA = DATA.value.beta, LBETA = DATA.odds.logisticBeta, HTHETA = DATA.odds.hazardTheta;
   var LOG100M = Math.log(100000000);
   function famIdx(f) { var i = FAMS.indexOf(f); return i < 0 ? FAMS.indexOf('Other') : i; }
+  function catIdx(c) { var i = CATS.indexOf(c === null || c === undefined ? 'none' : c); return i < 0 ? 0 : i; }
   function sig(z) { return z >= 0 ? 1 / (1 + Math.exp(-z)) : Math.exp(z) / (1 + Math.exp(z)); }
   function ageY(row) { return row.age_days === null || row.age_days === undefined ? DATA.odds.medianAgeY : row.age_days / 365; }
   function multipleOf(row) {
     var lt = Math.log(row.tvl_usd) - LOG100M, s = BETA[0] + BETA[1] * lt;
-    s += BETA[2 + famIdx(row.family)];
+    s += BETA[2 + catIdx(row.category)];
     return Math.exp(s);
   }
   function hazardPred(ageYv, lt, fi) {
@@ -75,10 +77,11 @@
     return Math.min(1, Math.max(0, 1 - sLater / sNow));
   }
   // Mirror lib/model.ts exactly: if-it-launches is rounded to a whole dollar first,
-  // then the odds are applied and the result is rounded again.
+  // then the odds are applied (halved for off-list rows, which share a launch with
+  // a parent) and the result is rounded again.
   function recomputedImplied(row) {
     var ifLaunches = Math.max(1, Math.round(row.tvl_usd * multipleOf(row)));
-    return Math.max(1, Math.round(ifLaunches * oddsOf(row)));
+    return Math.max(1, Math.round(ifLaunches * oddsOf(row) * (row.tier === 'off-list' ? 0.5 : 1)));
   }
   var RECHECK = (function () {
     var ok = 0;
@@ -201,7 +204,7 @@
       el('h1', { text: DATA.watchlist_size + ' watchlist protocols, ranked by what a token would be worth' }),
       el('p', null,
         'The watchlist is the floor: every protocol with at least $' + Math.round(DATA.floor_usd / 1e6) + 'M of TVL and no token on record. ' +
-        'The early radar adds ' + DATA.early_size + ' pre-token protocols below that floor. ',
+        'The early radar adds ' + DATA.early_size + ' pre-token protocols below that floor, and ' + DATA.off_list_size + ' more at or above it that the house list leaves out because DefiLlama names a parent for them — ranked at half value and tagged Off-list, because they share a launch with that parent. ',
         el('b', { text: 'Implied value = TVL x fitted multiple x token odds' }),
         '. The multiple is fit on ' + v.nTraded + ' traded tokens; the odds are the peers\u2019 record, averaged over two models. ',
         'A value is a model, not a price, and never a promise that a token launches.'
@@ -217,16 +220,16 @@
       kpi('Value model, walk-forward', fmtX(v.walkForwardMiss), 'typical miss pricing later-listed tokens by earlier ones; flat multiple ' + fmtX(v.flatWalkForwardMiss)),
       kpi('Range honesty', Math.round(DATA.value.coverage2575 * 100) + '% · ' + Math.round(DATA.value.coverage1090 * 100) + '%', 'of real caps inside the printed P25\u2013P75 (stated 50%) and P10\u2013P90 (stated 80%)'),
       kpi('Token odds, ensemble', o.models[3].walkForward.brier.toFixed(3), 'Brier, walk-forward, vs ' + o.models[0].walkForward.brier.toFixed(3) + ' base rate; leave-one-out ' + o.models[3].loo.brier.toFixed(3) + ' vs ' + o.models[0].loo.brier.toFixed(3)),
-      kpi('Terms that survived', '2 of 6 · 2 models', 'value terms kept of 6 tested; token odds averaged over a logistic and a hazard'),
+      kpi('Terms that survived', DATA.value.terms.filter(function (t) { return t.kept; }).length + ' of ' + DATA.value.terms.length + ' · 2 models', 'value terms kept of ' + DATA.value.terms.length + ' tested; token odds averaged over a logistic and a hazard'),
       kpi('Worth farming', vc.FARM + ' of ' + DATA.board_size, 'FARM under the default scenario; ' + vc.MARGINAL + ' marginal, ' + vc.SKIP + ' skip'),
-      kpi('Watchlist ranked', DATA.watchlist_size + ' / ' + DATA.watchlist_size, 'plus ' + DATA.early_size + ' pre-token protocols below the floor')
+      kpi('Watchlist ranked', DATA.watchlist_size + ' / ' + DATA.watchlist_size, 'plus ' + DATA.early_size + ' early below the floor and ' + DATA.off_list_size + ' off-list at half value')
     );
   }
   function ledger() {
     var L = DATA.ledger, total = L.total;
     function seg(count, color) { return el('i', { style: 'width:' + (100 * count / total).toFixed(1) + '%;background:' + color }); }
     var legend = [
-      ['Ranked · watchlist ' + L.rankedWatchlist, '#0e7490'], ['Ranked · early ' + L.rankedEarly, '#38bdf8'],
+      ['Ranked · watchlist ' + L.rankedWatchlist, '#0e7490'], ['Ranked · early ' + L.rankedEarly, '#38bdf8'], ['Ranked · off-list ' + L.rankedOffList, '#7c3aed'],
       ['Token trades ' + L.tokenTrades, '#94a3b8'], ['Excluded · wrapped, staked or bridged ' + (L.excludedByReason[0] ? L.excludedByReason[0].count : 0), '#d6a419'],
       ['Excluded · exchange ' + (L.excludedByReason[1] ? L.excludedByReason[1].count : 0), '#b45309'],
       ['Excluded · other reasons ' + (L.excludedPreToken - (L.excludedByReason[0] ? L.excludedByReason[0].count : 0) - (L.excludedByReason[1] ? L.excludedByReason[1].count : 0)), '#e4ddcd'],
@@ -234,7 +237,7 @@
     return el('div', { class: 'ledger' },
       el('h2', { text: 'Protocol accounting' }),
       el('p', { class: 'sub', text: 'All ' + total + ' snapshot protocols in exactly one group. Nothing is counted twice, nothing is left out.' }),
-      el('div', { class: 'bar' }, legend.map(function (l) { return seg(l[1] === '#0e7490' ? L.rankedWatchlist : l[1] === '#38bdf8' ? L.rankedEarly : l[1] === '#94a3b8' ? L.tokenTrades : l[1] === '#d6a419' ? (L.excludedByReason[0] ? L.excludedByReason[0].count : 0) : l[1] === '#b45309' ? (L.excludedByReason[1] ? L.excludedByReason[1].count : 0) : L.excludedPreToken - (L.excludedByReason[0] ? L.excludedByReason[0].count : 0) - (L.excludedByReason[1] ? L.excludedByReason[1].count : 0), l[1]); })),
+      el('div', { class: 'bar' }, legend.map(function (l) { return seg(l[1] === '#0e7490' ? L.rankedWatchlist : l[1] === '#38bdf8' ? L.rankedEarly : l[1] === '#7c3aed' ? L.rankedOffList : l[1] === '#94a3b8' ? L.tokenTrades : l[1] === '#d6a419' ? (L.excludedByReason[0] ? L.excludedByReason[0].count : 0) : l[1] === '#b45309' ? (L.excludedByReason[1] ? L.excludedByReason[1].count : 0) : L.excludedPreToken - (L.excludedByReason[0] ? L.excludedByReason[0].count : 0) - (L.excludedByReason[1] ? L.excludedByReason[1].count : 0), l[1]); })),
       el('div', { class: 'legend' }, legend.map(function (l) { return el('span', null, el('span', { class: 'sw', style: 'background:' + l[1] }), l[0]); })),
       el('div', { class: 'checks' },
         el('span', { class: 'check', html: '\u2713 this table = board.json: ' + L.ranked + ' of ' + L.ranked + ' rows recomputed here' }),
@@ -325,15 +328,15 @@
     });
     var coefLines = [
       'Value multiple: log(cap/TVL) = ' + v.beta[0].toFixed(3) + ' \u00b1 ' + v.se[0].toFixed(3) + ' ' +
-      v.beta[1].toFixed(3) + ' \u00b1 ' + v.se[1].toFixed(3) + ' \u00d7 (ln TVL \u2212 ln $100M) + family effect (ridge 64).',
-      'Family effects: ' + v.families.map(function (f, i) { return f + ' ' + (v.beta[2 + i] >= 0 ? '+' : '') + v.beta[2 + i].toFixed(3) + ' \u00b1 ' + v.se[2 + i].toFixed(3); }).join(', ') + '.',
+      v.beta[1].toFixed(3) + ' \u00b1 ' + v.se[1].toFixed(3) + ' \u00d7 (ln TVL \u2212 ln $100M) + category effect (ridge 16).',
+      'Category effects, largest first: ' + v.categories.map(function (c, i) { return { c: c, b: v.beta[2 + i], s: v.se[2 + i] }; }).sort(function (a, b) { return Math.abs(b.b) - Math.abs(a.b); }).slice(0, 6).map(function (e) { return e.c + ' ' + (e.b >= 0 ? '+' : '') + e.b.toFixed(3) + ' \u00b1 ' + e.s.toFixed(3); }).join(', ') + ' — ' + v.categories.length + ' categories in all.',
       'Token odds: logistic on age, size and family, and a current-status Weibull hazard with shape k = ' + o.shapeK.toFixed(3) + ' (below 1: the launch hazard falls with age).',
       'Ranges: P25\u2013P75 multiplies the implied value by ' + v.quantiles.q25.toFixed(2) + '\u2013' + v.quantiles.q75.toFixed(2) + '; P10\u2013P90 by ' + v.quantiles.q10.toFixed(2) + '\u2013' + v.quantiles.q90.toFixed(2) + '.',
       'Peers: ' + o.nPeers + ' protocols the house rule keeps (' + o.nPeersWithAge + ' with a listing date); ' + Math.round(o.baseRate * 100) + '% record a token.',
     ];
     return el('section', null,
       el('h2', { text: 'Out-of-sample evidence' }),
-      el('p', { class: 'sub', text: 'A term is kept only when it lowers the held-out miss on BOTH tests: leave-one-out and walk-forward (earlier-listed protocols price later-listed ones). What failed is shown, not hidden.' }),
+      el('p', { class: 'sub', text: 'An extra term is kept only when it lowers the held-out miss on BOTH tests: leave-one-out and walk-forward (earlier-listed protocols price later-listed ones). The grouping basis is chosen by the mean of the two misses. What failed is shown, not hidden.' }),
       el('div', { class: 'ev' },
         el('div', { class: 'panel' },
           el('h3', { text: 'Value if a token launches — typical miss, ' + v.validation.nTraded + ' traded tokens' }),
@@ -379,7 +382,7 @@
     return el('div', { class: 'controls' },
       search,
       sel('verdict', 'verdicts', ['all', 'FARM', 'MARGINAL', 'SKIP'], state.verdict, function (v) { state.verdict = v; }),
-      sel('tier', 'tiers', ['all', 'watchlist', 'early'], state.tier, function (v) { state.tier = v; }),
+      sel('tier', 'tiers', ['all', 'watchlist', 'early', 'off-list'], state.tier, function (v) { state.tier = v; }),
       sel('family', 'families', fams, state.family, function (v) { state.family = v; }),
       sel('chain', 'chains', chains, state.chain, function (v) { state.chain = v; }),
       tabs,
@@ -417,7 +420,7 @@
         el('td', { class: 'num', text: String(r.rank) }),
         el('td', null, el('div', null,
           el('b', { text: r.name }),
-          r.tier === 'watchlist' ? el('span', { class: 'badge watch', text: 'Watchlist' }) : el('span', { class: 'badge early', text: 'Early' }),
+          r.tier === 'watchlist' ? el('span', { class: 'badge watch', text: 'Watchlist' }) : r.tier === 'off-list' ? el('span', { class: 'badge off', text: 'Off-list' }) : el('span', { class: 'badge early', text: 'Early' }),
           el('div', { class: 'sub', text: r.family + ' on ' + (r.chains && r.chains.length ? r.chains.slice(0, 2).join(', ') : 'an unnamed chain') })
         )),
         el('td', { class: 'num', text: fmtUsd(r.tvl_usd) }),
@@ -510,7 +513,7 @@
     var at26w = farmVerdict(row, { mode: sc.mode, planShare: sc.planShare, fixedCapital: sc.fixedCapital, dropShare: sc.dropShare, horizonWeeks: 26, hourlyBar: sc.hourlyBar, tbillRate: sc.tbillRate });
     dialog.appendChild(el('div', { class: 'detail-head' },
       el('div', null,
-        el('span', { class: 'sub', text: 'Rank ' + row.rank + ' of ' + DATA.board_size + ' · ' + (row.tier === 'watchlist' ? 'Watchlist' : 'Early, below the floor') }),
+        el('span', { class: 'sub', text: 'Rank ' + row.rank + ' of ' + DATA.board_size + ' · ' + (row.tier === 'watchlist' ? 'Watchlist' : row.tier === 'off-list' ? 'Off-list — DefiLlama names a parent, so its implied value is halved' : 'Early, below the floor') }),
         el('h2', { id: 'detail-title', text: row.name }),
         el('p', { class: 'sub', text: row.family + ' on ' + (row.chains && row.chains.length ? row.chains.join(', ') : 'an unnamed chain') })
       ),

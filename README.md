@@ -8,6 +8,8 @@ A token launch radar dashboard for make.fun's token-radar-01 bounty. It reads th
 
 The value multiple and the token odds are fitted from the snapshot's own figures — never a hardcoded list of names. Terms that fail both held-out tests are shown as "tested, not kept". The printed P25–P75 / P10–P90 ranges are calibrated against real caps and reported honestly. The odds are the peers' record, not a forecast: the page never says a token will launch.
 
+Radar-3 (28 Nov 2026): the value multiple now uses a category effect over the snapshot's own categories (ridge 16), chosen by the mean of the two held-out misses over the nine-family basis. The board also ranks the 20 rankable pre-token protocols at or above the $50M floor that the house list leaves out (DefiLlama names a parent for them), at half implied value and tagged Off-list.
+
 ## Run it
 
 ```sh
